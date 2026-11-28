@@ -15,6 +15,7 @@ import { MorganMiddleware } from './shared/common/logger/morgan.middleware';
 import { trace, context, SpanStatusCode } from '@opentelemetry/api';
 import { TraceContextService } from './shared/common/tracing/trace-context.service';
 import { TracingModule } from './shared/common/tracing/tracing.module';
+import { DoriModule } from './dori/dori.module';
 
 @Module({
   imports: [
@@ -29,6 +30,8 @@ import { TracingModule } from './shared/common/tracing/tracing.module';
     TasksModule,
     TransactionGatewayModule,
     TracingModule,
+    // DORI observer: an empty module unless DORI_ENABLED=true.
+    DoriModule.register(),
   ],
   controllers: [AppController],
   providers: [
