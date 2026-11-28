@@ -41,9 +41,7 @@ export function computeEventKey(parts: EventKeyParts): string {
       toBigInt(parts.logIndex),
     ],
   );
-  return keccak256(
-    concat([Buffer.from(EVENT_KEY_DOMAIN, 'utf8'), encoded]),
-  );
+  return keccak256(concat([Buffer.from(EVENT_KEY_DOMAIN, 'utf8'), encoded]));
 }
 
 /**

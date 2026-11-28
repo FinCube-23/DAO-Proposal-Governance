@@ -55,6 +55,11 @@ export interface HeadProvider {
   lastHead(): number | null;
 }
 
+/** A HeadProvider whose advances can be subscribed to (the WS source releases held events on them). */
+export interface HeadSource extends HeadProvider {
+  onAdvance(listener: (head: number) => void): void;
+}
+
 /** In-memory counters. Names are free-form, e.g. `dropped_address_mismatch`. */
 export interface DoriMetrics {
   inc(name: string, source?: SourceId | string, by?: number): void;
@@ -84,7 +89,12 @@ export interface CanonicalRequest {
  * - error: transport or RPC error. Retried.
  */
 export type CanonicalResult =
-  | { status: 'found'; digest: string; event: NormalizedEvent }
+  | {
+      status: 'found';
+      digest: string;
+      /** Built from the receipt log; it is not an observation of any source. */
+      event: Omit<NormalizedEvent, 'source'>;
+    }
   | {
       status: 'absent';
       reason: 'reverted' | 'log_missing' | 'log_mismatch' | 'out_of_scope';

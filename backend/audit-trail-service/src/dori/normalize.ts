@@ -5,6 +5,12 @@ import { NormalizedEvent, SourceId } from './dori.types';
  * Every function throws on malformed input; callers drop and count.
  */
 
+/** logIndex and proposalType are stored in integer columns; proposalType is a uint8. */
+export const MAX_LOG_INDEX = 2_147_483_647;
+export const MAX_PROPOSAL_TYPE = 255;
+/** Bounds what a hostile source can make the observer store per observation. */
+export const MAX_DATA_BYTES = 65_536;
+
 const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const HEX_RE = /^0x([0-9a-fA-F]{2})*$/;
@@ -103,23 +109,37 @@ export function decodeSubgraphId(id: string): {
   return { txHash, logIndex };
 }
 
+function withinBounds<
+  T extends { logIndex: number; proposalType: number; data: string },
+>(event: T): T {
+  if (event.logIndex > MAX_LOG_INDEX) throw new Error('logIndex out of range');
+  if (event.proposalType > MAX_PROPOSAL_TYPE) {
+    throw new Error('proposalType does not fit in a uint8');
+  }
+  if ((event.data.length - 2) / 2 > MAX_DATA_BYTES)
+    throw new Error('log data too large');
+  return event;
+}
+
 /**
  * ProposalAdded(uint8 indexed proposalType, uint256 indexed proposalId, bytes data):
  * topics = [topic0, proposalType, proposalId].
  */
-export function normalizeRpcLog(
-  source: SourceId,
+export function normalizeRpcLogBody(
   log: RpcLog,
   ctx: NormalizeContext,
-): NormalizedEvent {
-  if (log.blockNumber == null || log.transactionHash == null || log.logIndex == null) {
+): Omit<NormalizedEvent, 'source'> {
+  if (
+    log.blockNumber == null ||
+    log.transactionHash == null ||
+    log.logIndex == null
+  ) {
     throw new Error('log is pending (no block number, tx hash or log index)');
   }
   if (!Array.isArray(log.topics) || log.topics.length < 3) {
     throw new Error('log has fewer than 3 topics');
   }
-  return {
-    source,
+  return withinBounds({
     chainId: ctx.chainId,
     contract: normalizeAddress(log.address),
     txHash: normalizeHash(log.transactionHash),
@@ -129,7 +149,15 @@ export function normalizeRpcLog(
     proposalType: parseQuantity(normalizeHash(log.topics[1])),
     data: normalizeHex(log.data),
     removed: log.removed === true,
-  };
+  });
+}
+
+export function normalizeRpcLog(
+  source: SourceId,
+  log: RpcLog,
+  ctx: NormalizeContext,
+): NormalizedEvent {
+  return { source, ...normalizeRpcLogBody(log, ctx) };
 }
 
 /**
@@ -145,8 +173,8 @@ export function normalizeSubgraphEntity(
   if (txHash !== idTxHash) {
     throw new Error('subgraph entity id does not match its transactionHash');
   }
-  return {
-    source: 'subgraph',
+  return withinBounds({
+    source: 'subgraph' as const,
     chainId: ctx.chainId,
     contract: normalizeAddress(ctx.contract),
     txHash,
@@ -156,5 +184,5 @@ export function normalizeSubgraphEntity(
     proposalType: parseQuantity(entity.proposalType),
     data: normalizeHex(entity.data),
     removed: false,
-  };
+  });
 }
