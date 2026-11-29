@@ -16,6 +16,12 @@ notifications without touching the existing flow.
 
 All three sources are normalised to one event (lowercase hashes and addresses, integer
 block number and log index, `proposalId` as a decimal string) before hashing.
+`data` is the **value** of the event's `bytes data` parameter. An RPC log carries it
+ABI-encoded (offset word, length word, padded payload), so the WebSocket, `eth_getLogs` and the
+canonical lookup decode it; the subgraph already stores the decoded value (`event.params.data`).
+A log whose data is not the canonical encoding of one `bytes` value is dropped and counted
+(`dropped_malformed`). Without this, every RPC source would hash different bytes than the subgraph
+for the same event (checked live in `live-logindex.spec.ts`).
 
 ```
 EventKey = keccak256( utf8("DORI-EVENT-v1") || abi.encode(uint256 chainId, address contract,

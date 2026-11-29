@@ -1,3 +1,4 @@
+import { defaultAbiCoder } from '@ethersproject/abi';
 import { NormalizedEvent, SourceId } from './dori.types';
 
 /**
@@ -10,6 +11,9 @@ export const MAX_LOG_INDEX = 2_147_483_647;
 export const MAX_PROPOSAL_TYPE = 255;
 /** Bounds what a hostile source can make the observer store per observation. */
 export const MAX_DATA_BYTES = 65_536;
+
+/** ABI head of a `bytes` value: offset word + length word. */
+const ABI_BYTES_OVERHEAD = 64;
 
 const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -52,6 +56,39 @@ export function normalizeAddress(value: string): string {
     throw new Error(`invalid address: ${String(value).slice(0, 80)}`);
   }
   return value.toLowerCase();
+}
+
+/**
+ * `data` of a normalised event is the VALUE of the event's `bytes data`
+ * parameter, the same thing the subgraph stores (`event.params.data`). An
+ * RPC log carries it ABI-encoded (offset word, length word, padded payload),
+ * so it is decoded here: hashing the raw log data would give every RPC source
+ * a different digest than the subgraph for the very same event.
+ *
+ * Strict: the log data must be exactly the canonical encoding of one `bytes`
+ * value, otherwise this throws and the caller drops and counts the log.
+ */
+export function decodeLogDataBytes(logData: string): string {
+  const hex = normalizeHex(logData);
+  // bound the work before decoding (payload + two words + padding)
+  if ((hex.length - 2) / 2 > MAX_DATA_BYTES + ABI_BYTES_OVERHEAD + 32) {
+    throw new Error('log data too large');
+  }
+  let decoded: string;
+  try {
+    [decoded] = defaultAbiCoder.decode(['bytes'], hex);
+  } catch {
+    throw new Error('log data is not an ABI-encoded bytes value');
+  }
+  if (defaultAbiCoder.encode(['bytes'], [decoded]).toLowerCase() !== hex) {
+    throw new Error('log data is not the canonical encoding of a bytes value');
+  }
+  return normalizeHex(decoded);
+}
+
+/** Inverse of decodeLogDataBytes: what a node reports as `data` for a `bytes data` parameter. */
+export function encodeLogDataBytes(data: string): string {
+  return defaultAbiCoder.encode(['bytes'], [normalizeHex(data)]).toLowerCase();
 }
 
 export function normalizeHex(value: string): string {
@@ -123,7 +160,7 @@ function withinBounds<
 
 /**
  * ProposalAdded(uint8 indexed proposalType, uint256 indexed proposalId, bytes data):
- * topics = [topic0, proposalType, proposalId].
+ * topics = [topic0, proposalType, proposalId]; log.data = abi.encode(bytes data).
  */
 export function normalizeRpcLogBody(
   log: RpcLog,
@@ -147,7 +184,7 @@ export function normalizeRpcLogBody(
     blockNumber: parseQuantity(log.blockNumber),
     proposalId: parseUint256(normalizeHash(log.topics[2])),
     proposalType: parseQuantity(normalizeHash(log.topics[1])),
-    data: normalizeHex(log.data),
+    data: decodeLogDataBytes(log.data),
     removed: log.removed === true,
   });
 }

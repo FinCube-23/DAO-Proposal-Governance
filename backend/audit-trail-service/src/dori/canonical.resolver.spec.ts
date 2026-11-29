@@ -3,7 +3,7 @@ import { DoriConfig, loadDoriConfig } from './dori.config';
 import { NormalizedEvent } from './dori.types';
 import { computeDigest, computeEventKey } from './event-key';
 import { InMemoryMetrics } from './metrics';
-import { RpcLog } from './normalize';
+import { encodeLogDataBytes, RpcLog } from './normalize';
 
 const CHAIN_ID = '11155111';
 const CONTRACT = '0x5202ca1edcbb5a8869d27ae02b5ec41f7f37facf';
@@ -31,7 +31,7 @@ function makeLog(overrides: Partial<RpcLog> = {}): RpcLog {
   return {
     address: CONTRACT,
     topics: [TOPIC0, pad32(0), pad32(1)],
-    data: '0x',
+    data: encodeLogDataBytes('0x'),
     blockNumber: '0x88000d',
     transactionHash: TX_HASH,
     logIndex: '0x2a',
@@ -92,7 +92,10 @@ describe('CanonicalResolverImpl', () => {
     const { resolver } = setup(
       makeReceipt([
         makeLog({ logIndex: '0x1', transactionHash: TX_HASH }),
-        makeLog({ data, topics: [TOPIC0, pad32(0), pad32(7)] }),
+        makeLog({
+          data: encodeLogDataBytes(data),
+          topics: [TOPIC0, pad32(0), pad32(7)],
+        }),
       ]),
     );
     const res = await resolver.resolve(REQ);

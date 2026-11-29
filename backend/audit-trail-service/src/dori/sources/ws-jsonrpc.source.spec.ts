@@ -4,6 +4,7 @@ import WebSocket = require('ws');
 import { DoriConfig } from '../dori.config';
 import { HeadSource, NormalizedEvent } from '../dori.types';
 import { InMemoryMetrics } from '../metrics';
+import { encodeLogDataBytes } from '../normalize';
 import { WsJsonRpcSource } from './ws-jsonrpc.source';
 
 jest.setTimeout(15000);
@@ -46,7 +47,8 @@ function mkLog(o: {
   return {
     address: CONTRACT,
     topics: [TOPIC0, pad32(o.type ?? 1), pad32(o.proposalId ?? o.block)],
-    data: o.data ?? '0xABCD',
+    // the node reports the bytes parameter ABI-encoded
+    data: encodeLogDataBytes(o.data ?? '0xabcd'),
     blockNumber: '0x' + o.block.toString(16),
     transactionHash: pad32(o.tx ?? o.block),
     logIndex: '0x' + (o.logIndex ?? 0).toString(16),

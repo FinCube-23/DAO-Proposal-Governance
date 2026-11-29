@@ -4,7 +4,9 @@ import {
   MAX_PROPOSAL_TYPE,
   RpcLog,
   SubgraphProposalAdded,
+  decodeLogDataBytes,
   decodeSubgraphId,
+  encodeLogDataBytes,
   normalizeAddress,
   normalizeHash,
   normalizeHex,
@@ -203,7 +205,7 @@ describe('normalizeRpcLog / normalizeRpcLogBody', () => {
       blockNumber: 8982733,
       proposalId: '1',
       proposalType: 0,
-      data: '0x' + '20'.padStart(64, '0') + '0'.repeat(64),
+      data: '0x', // the VALUE of the bytes parameter, not the ABI-encoded log data
       removed: false,
     });
   });
@@ -291,8 +293,11 @@ describe('normalizeRpcLog / normalizeRpcLogBody', () => {
     ).toBe(false);
   });
 
-  it('empty data is accepted', () => {
-    expect(normalizeRpcLog('ws', rpcLog({ data: '0x' }), ctx).data).toBe('0x');
+  it('empty bytes (abi.encode of "") normalise to 0x; raw 0x is not a valid encoding', () => {
+    expect(normalizeRpcLog('ws', rpcLog(), ctx).data).toBe('0x');
+    expect(() => normalizeRpcLog('ws', rpcLog({ data: '0x' }), ctx)).toThrow(
+      /ABI-encoded bytes/,
+    );
   });
 
   it.each([
@@ -413,20 +418,92 @@ describe('normalizeSubgraphEntity', () => {
 });
 
 describe('cross-source agreement', () => {
-  it('a log and its subgraph entity of the same event share EventKey and digest', () => {
-    const fromRpc = normalizeRpcLog('ws', rpcLog(), ctx);
-    const fromGraph = normalizeSubgraphEntity(
-      {
-        id: REAL_ID_1,
-        transactionHash: TX_HASH,
-        proposalId: '1',
-        proposalType: '0',
-        data: fromRpc.data,
-        blockNumber: '8982733',
-      },
-      { chainId: CHAIN_ID, contract: CONTRACT },
-    );
+  // Real event on Sepolia (block 8982349, logIndex 42, tx 0x327b...512b): the
+  // node reports the log data ABI-encoded (96 bytes), the subgraph stores the
+  // decoded bytes parameter (20 bytes, an address).
+  const REAL_LOG_DATA =
+    '0x' +
+    '20'.padStart(64, '0') +
+    '14'.padStart(64, '0') +
+    '8152f498e91df80be19a28c83d8596f59fba80bd' +
+    '0'.repeat(24);
+  const REAL_PARAM = '0x8152f498e91df80be19a28c83d8596f59fba80bd';
+  const REAL_TX =
+    '0x327b2b2883cbf6caefffebe5fe31f3135964c527c04f08e5470410f23e41512b';
+
+  const realLog = (): RpcLog =>
+    rpcLog({
+      topics: [TOPIC0, pad32(0), pad32(1)],
+      data: REAL_LOG_DATA,
+      transactionHash: REAL_TX,
+      blockNumber: '8982349',
+      logIndex: '42',
+    });
+  const realEntity = (): SubgraphProposalAdded => ({
+    id: `${REAL_TX}2a000000`,
+    transactionHash: REAL_TX,
+    proposalId: '1',
+    proposalType: '0',
+    data: REAL_PARAM,
+    blockNumber: '8982349',
+  });
+
+  it('an RPC log and the subgraph entity of the same real event share EventKey AND digest', () => {
+    const fromRpc = normalizeRpcLog('ws', realLog(), ctx);
+    const fromGraph = normalizeSubgraphEntity(realEntity(), {
+      chainId: CHAIN_ID,
+      contract: CONTRACT,
+    });
+    expect(fromRpc.data).toBe(REAL_PARAM);
+    expect(fromGraph.data).toBe(REAL_PARAM);
     expect(evidenceOf(fromGraph)).toEqual(evidenceOf(fromRpc));
+  });
+
+  it('hashing the raw log data instead would have split them (the bug this guards against)', () => {
+    const fromGraph = normalizeSubgraphEntity(realEntity(), {
+      chainId: CHAIN_ID,
+      contract: CONTRACT,
+    });
+    const raw = evidenceOf({ ...fromGraph, data: REAL_LOG_DATA });
+    expect(raw.eventKey).toBe(evidenceOf(fromGraph).eventKey);
+    expect(raw.digest).not.toBe(evidenceOf(fromGraph).digest);
+  });
+
+  it('ws, getlogs and canonical normalisation agree', () => {
+    const a = normalizeRpcLog('ws', realLog(), ctx);
+    const b = normalizeRpcLog('getlogs', realLog(), ctx);
+    const body = normalizeRpcLogBody(realLog(), ctx);
+    expect(evidenceOf(a)).toEqual(evidenceOf(b));
+    // the canonical lookup builds its event from the body (no source)
+    expect({ ...a, source: undefined }).toEqual({ ...body, source: undefined });
+  });
+});
+
+describe('decodeLogDataBytes / encodeLogDataBytes', () => {
+  it.each([
+    ['0x'],
+    ['0xab'],
+    ['0x' + 'cd'.repeat(32)],
+    ['0x' + 'ef'.repeat(33)],
+  ])('round-trips %s', (value) => {
+    expect(decodeLogDataBytes(encodeLogDataBytes(value))).toBe(value);
+  });
+
+  const good = encodeLogDataBytes('0xabcd');
+  it.each([
+    ['empty', '0x'],
+    ['a single word', '0x' + '20'.padStart(64, '0')],
+    ['truncated payload', good.slice(0, good.length - 2)],
+    ['trailing garbage', good + '00'],
+    ['non-zero padding', good.slice(0, good.length - 2) + '01'],
+    ['wrong offset', '0x' + '40'.padStart(64, '0') + good.slice(66)],
+    [
+      'length beyond the data',
+      '0x' + '20'.padStart(64, '0') + 'ff'.padStart(64, '0') + '00'.repeat(32),
+    ],
+    ['not hex', '0xzz'],
+  ])('rejects %s', (_name, value) => {
+    expect(() => decodeLogDataBytes(value)).toThrow();
   });
 });
 
@@ -495,10 +572,20 @@ describe('storage bounds (integer columns, bounded payload)', () => {
   it('bounds the log data a source can make the observer store', () => {
     const ok = '0x' + 'ab'.repeat(MAX_DATA_BYTES);
     const tooBig = '0x' + 'ab'.repeat(MAX_DATA_BYTES + 1);
-    expect(normalizeRpcLog('ws', rpcLog({ data: ok }), ctx).data).toBe(ok);
-    expect(() => normalizeRpcLog('ws', rpcLog({ data: tooBig }), ctx)).toThrow(
-      /too large/,
-    );
+    expect(
+      normalizeRpcLog('ws', rpcLog({ data: encodeLogDataBytes(ok) }), ctx).data,
+    ).toBe(ok);
+    expect(() =>
+      normalizeRpcLog('ws', rpcLog({ data: encodeLogDataBytes(tooBig) }), ctx),
+    ).toThrow(/too large/);
+    // a log far beyond the bound is refused before it is decoded
+    expect(() =>
+      normalizeRpcLog(
+        'ws',
+        rpcLog({ data: '0x' + '00'.repeat(MAX_DATA_BYTES * 4) }),
+        ctx,
+      ),
+    ).toThrow(/too large/);
     expect(() =>
       normalizeSubgraphEntity(entity({ data: tooBig }), sctx),
     ).toThrow(/too large/);

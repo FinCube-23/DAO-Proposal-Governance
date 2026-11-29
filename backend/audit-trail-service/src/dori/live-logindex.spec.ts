@@ -1,6 +1,13 @@
 import axios from 'axios';
-import { computeEventKey } from './event-key';
-import { decodeSubgraphId, parseQuantity } from './normalize';
+import { computeEventKey, evidenceOf } from './event-key';
+import {
+  decodeSubgraphId,
+  normalizeRpcLog,
+  normalizeSubgraphEntity,
+  parseQuantity,
+  RpcLog,
+  SubgraphProposalAdded,
+} from './normalize';
 import { JsonRpcHttpClient } from './rpc.client';
 
 /**
@@ -10,7 +17,10 @@ import { JsonRpcHttpClient } from './rpc.client';
  *
  * It proves that the subgraph entity id (txHash || uint32 LE logIndex) carries
  * the BLOCK-WIDE log index, i.e. the one eth_getTransactionReceipt reports,
- * and not a transaction-local index. Neither URL is ever printed or included
+ * and not a transaction-local index. It also proves that the RPC log and the
+ * subgraph entity of the same event normalise to the same EventKey AND the
+ * same digest (the log carries `bytes data` ABI-encoded, the subgraph the
+ * decoded value). Neither URL is ever printed or included
  * in an assertion message: both may carry an API key.
  */
 
@@ -27,7 +37,9 @@ const SAMPLE_SIZE = 10;
 interface ReceiptLog {
   address: string;
   topics: string[];
+  data: string;
   logIndex: string;
+  blockNumber?: string;
   transactionHash: string;
 }
 interface Receipt {
@@ -35,11 +47,7 @@ interface Receipt {
   blockNumber: string;
   logs: ReceiptLog[];
 }
-interface GraphEntity {
-  id: string;
-  transactionHash: string;
-  blockNumber: string;
-}
+type GraphEntity = SubgraphProposalAdded;
 interface Row {
   txHash: string;
   blockNumber: string;
@@ -50,7 +58,7 @@ interface Row {
 }
 
 async function querySubgraph(url: string): Promise<GraphEntity[]> {
-  const query = `{ proposalAddeds(first: ${SAMPLE_SIZE}, orderBy: blockNumber, orderDirection: asc) { id transactionHash blockNumber } }`;
+  const query = `{ proposalAddeds(first: ${SAMPLE_SIZE}, orderBy: blockNumber, orderDirection: asc) { id transactionHash blockNumber proposalId proposalType data } }`;
   let status: number;
   let body: any;
   try {
@@ -140,6 +148,22 @@ liveDescribe(
         const receiptLogIndex = parseQuantity((log as ReceiptLog).logIndex);
         expect((log as ReceiptLog).transactionHash.toLowerCase()).toBe(txHash);
         expect(logIndex).toBe(receiptLogIndex);
+
+        // Same event, two encodings: the evidence must still be identical.
+        const fromRpc = normalizeRpcLog(
+          'getlogs',
+          {
+            ...(log as ReceiptLog),
+            blockNumber: (log as ReceiptLog).blockNumber ?? r.blockNumber,
+          } as RpcLog,
+          { chainId: CHAIN_ID },
+        );
+        const fromGraph = normalizeSubgraphEntity(entity, {
+          chainId: CHAIN_ID,
+          contract: CONTRACT,
+        });
+        expect(fromRpc.data).toBe(fromGraph.data);
+        expect(evidenceOf(fromRpc)).toEqual(evidenceOf(fromGraph));
 
         if (logIndex >= r.logs.length) blockWideSeen = true;
 
