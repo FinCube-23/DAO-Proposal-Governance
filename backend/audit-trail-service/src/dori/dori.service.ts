@@ -4,12 +4,17 @@ import {
   Logger,
   OnApplicationBootstrap,
   OnModuleDestroy,
+  Optional,
 } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { CanonicalResolverImpl } from './canonical.resolver';
 import { redactUrl } from './dori.config';
-import { DORI_CONFIG, DoriConfigProvider } from './dori.tokens';
-import { DoriMetrics, EventSource } from './dori.types';
+import {
+  DORI_CONFIG,
+  DORI_STATE_LISTENER,
+  DoriConfigProvider,
+} from './dori.tokens';
+import { DoriMetrics, EventSource, StateChangeListener } from './dori.types';
 import { DoriRepository } from './dori.repository';
 import { HeadService } from './head.service';
 import { InMemoryMetrics } from './metrics';
@@ -37,16 +42,33 @@ export class DoriService implements OnApplicationBootstrap, OnModuleDestroy {
   private sources: EventSource[] = [];
   private metricsTimer: NodeJS.Timeout | null = null;
   private started = false;
+  private starting: Promise<boolean> | null = null;
 
   constructor(
     @Inject(DORI_CONFIG) private readonly loaded: DoriConfigProvider,
     private readonly repository: DoriRepository,
     private readonly dataSource: DataSource,
+    @Optional()
+    @Inject(DORI_STATE_LISTENER)
+    private readonly stateListener: StateChangeListener | null = null,
   ) {}
 
   /** Runs after every module is initialised; deliberately not awaited so a slow RPC never delays boot. */
   onApplicationBootstrap(): void {
-    void this.start();
+    this.starting = this.start();
+  }
+
+  /**
+   * Resolves with the outcome of the start begun at bootstrap (true: running,
+   * false: refused or failed, already logged). Never rejects.
+   */
+  ready(): Promise<boolean> {
+    return this.starting ?? Promise.resolve(this.started);
+  }
+
+  /** Counter snapshot (in memory), also available after stop(). */
+  counters(): Record<string, number> {
+    return this.metrics.snapshot();
   }
 
   async start(): Promise<boolean> {
@@ -80,6 +102,8 @@ export class DoriService implements OnApplicationBootstrap, OnModuleDestroy {
         canonical,
         this.metrics,
         () => this.sources,
+        Date.now,
+        this.stateListener,
       );
       const sink = this.reconciler.sink();
 

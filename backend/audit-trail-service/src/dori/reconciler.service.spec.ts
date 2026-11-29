@@ -13,6 +13,7 @@ import {
   EventState,
   NormalizedEvent,
   SourceId,
+  StateChange,
 } from './dori.types';
 import { computeDigest, evidenceOf } from './event-key';
 import { InMemoryMetrics } from './metrics';
@@ -1280,15 +1281,48 @@ describe('ReconcilerService', () => {
       expect(due.length).toBeGreaterThan(0);
     });
 
-    it('after stop, ingest schedules no kick timer', async () => {
+    it('after stop, ingest writes nothing, counts the drop and schedules no timer', async () => {
       h = harness({}, async () => foundResult(ev('ws')));
       await h.rec.stop();
       await h.rec.ingest(ev('ws'));
       await h.rec.ingest(dissent('getlogs'));
-      expect(h.store.row().state).toBe('CONFLICT');
+      expect(h.store.events.size).toBe(0);
+      expect(h.store.observations).toHaveLength(0);
+      expect(h.metrics.snapshot()['ingest_after_stop{ws}']).toBe(1);
+      expect(h.metrics.snapshot()['ingest_after_stop{getlogs}']).toBe(1);
       expect(jest.getTimerCount()).toBe(0);
       await advance(1000);
       expect(h.resolve).not.toHaveBeenCalled();
+    });
+
+    it('stop waits for an ingest whose write is in flight, and that write lands', async () => {
+      h = harness();
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((r) => (release = r));
+      const original = h.store.recordObservation.bind(h.store);
+      jest
+        .spyOn(h.store, 'recordObservation')
+        .mockImplementation(async (...args) => {
+          await gate;
+          return original(...args);
+        });
+
+      const ingesting = h.rec.ingest(ev('ws'));
+      await flush();
+      expect(h.store.observations).toHaveLength(0);
+
+      let stopped = false;
+      const stopping = h.rec.stop().then(() => {
+        stopped = true;
+      });
+      await flush();
+      expect(stopped).toBe(false); // the write has not finished
+
+      release();
+      await Promise.all([ingesting, stopping]);
+      expect(stopped).toBe(true);
+      expect(h.store.observations).toHaveLength(1);
+      expect(h.store.row().state).toBe('OBSERVED');
     });
 
     it('the kick timer is unref-ed', async () => {
@@ -1349,5 +1383,145 @@ describe('ReconcilerService', () => {
       spy.mockRestore();
       expect(unref).toHaveBeenCalled();
     });
+  });
+});
+
+describe('ReconcilerService state-change listener', () => {
+  let rec: ReconcilerService;
+  let store: FakeStore;
+  let changes: StateChange[];
+  let resolve: jest.Mock<Promise<CanonicalResult>, [CanonicalRequest]>;
+
+  function build(
+    cfgOverrides: Partial<DoriConfig> = {},
+    listener: (c: StateChange) => void = (c) => changes.push(c),
+  ): void {
+    const cfg = cfgWith(cfgOverrides);
+    store = new FakeStore();
+    changes = [];
+    resolve = jest.fn<Promise<CanonicalResult>, [CanonicalRequest]>(
+      async () => ({ status: 'no_receipt' }) as CanonicalResult,
+    );
+    const sources = [
+      fakeSource('ws'),
+      fakeSource('getlogs'),
+      fakeSource('subgraph'),
+    ];
+    rec = new ReconcilerService(
+      cfg,
+      store,
+      { resolve },
+      new InMemoryMetrics(),
+      () => sources,
+      Date.now,
+      listener,
+    );
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: T0 });
+  });
+  afterEach(async () => {
+    await rec.stop();
+    jest.useRealTimers();
+  });
+
+  it('first observation, then quorum admission', async () => {
+    build();
+    await rec.ingest(ev('ws'));
+    await rec.ingest(ev('getlogs'));
+    expect(changes).toEqual([
+      { eventKey: KEY, from: null, to: 'OBSERVED', source: 'ws' },
+      {
+        eventKey: KEY,
+        from: 'OBSERVED',
+        to: 'ADMITTED',
+        via: 'quorum',
+        q: 2,
+        sources: ['getlogs', 'ws'],
+        missingSources: ['subgraph'],
+      },
+    ]);
+  });
+
+  it('a duplicate observation reports nothing', async () => {
+    build();
+    await rec.ingest(ev('ws'));
+    await rec.ingest(ev('ws'));
+    expect(changes).toHaveLength(1);
+  });
+
+  it('digest conflict, then canonical admission', async () => {
+    build();
+    resolve.mockImplementation(async () => foundResult(ev('ws')));
+    await rec.ingest(ev('ws'));
+    await rec.ingest(dissent('getlogs'));
+    await advance(1);
+    expect(changes.map((c) => [c.from, c.to, c.reason ?? c.via])).toEqual([
+      [null, 'OBSERVED', undefined],
+      ['OBSERVED', 'CONFLICT', 'digest_conflict'],
+      ['CONFLICT', 'ADMITTED', 'canonical'],
+    ]);
+  });
+
+  it('hold expiry, then canonical rejection of a phantom key', async () => {
+    build();
+    resolve.mockImplementation(
+      async () =>
+        ({ status: 'absent', reason: 'log_missing' }) as CanonicalResult,
+    );
+    await rec.ingest(ev('ws'));
+    rec.start();
+    await advance(cfgWith().holdMs + cfgWith().sweepMs);
+    expect(changes.map((c) => [c.from, c.to, c.reason])).toEqual([
+      [null, 'OBSERVED', undefined],
+      ['OBSERVED', 'CONFLICT', 'hold_expired'],
+      ['CONFLICT', 'REJECTED', 'log_missing'],
+    ]);
+  });
+
+  it('q=1: admission, then a dissent is reported as conflict_after_admit once', async () => {
+    build({ q: 1 });
+    await rec.ingest(ev('ws'));
+    await rec.ingest(dissent('getlogs'));
+    await rec.ingest(dissent('getlogs')); // redelivery: already flagged
+    expect(changes.map((c) => [c.from, c.to, c.reason ?? c.via])).toEqual([
+      [null, 'OBSERVED', undefined],
+      ['OBSERVED', 'ADMITTED', 'quorum'],
+      ['ADMITTED', 'ADMITTED', 'conflict_after_admit'],
+    ]);
+    expect(changes[2].source).toBe('getlogs');
+  });
+
+  it('a removed log rejects an unadmitted key', async () => {
+    build();
+    await rec.ingest(ev('ws'));
+    await rec.ingest(ev('getlogs', { removed: true }));
+    expect(changes.map((c) => [c.from, c.to, c.reason])).toEqual([
+      [null, 'OBSERVED', undefined],
+      ['OBSERVED', 'REJECTED', 'removed'],
+    ]);
+  });
+
+  it('a throwing listener never breaks reconciliation', async () => {
+    build({}, () => {
+      throw new Error('listener bug');
+    });
+    await rec.ingest(ev('ws'));
+    await rec.ingest(ev('getlogs'));
+    expect(store.row().state).toBe('ADMITTED');
+  });
+
+  it('runs without a listener', async () => {
+    build();
+    rec = new ReconcilerService(
+      cfgWith(),
+      store,
+      { resolve },
+      new InMemoryMetrics(),
+      () => [],
+    );
+    await rec.ingest(ev('ws'));
+    expect(store.row().state).toBe('OBSERVED');
   });
 });

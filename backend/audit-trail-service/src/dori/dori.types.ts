@@ -105,3 +105,27 @@ export type CanonicalResult =
 export interface CanonicalResolver {
   resolve(request: CanonicalRequest): Promise<CanonicalResult>;
 }
+
+/**
+ * One state change of an EventKey, reported to an optional listener (the
+ * observer entry point prints one JSON line per change). `from` is null for
+ * the first observation of a key. A key that is already ADMITTED reports
+ * ADMITTED -> ADMITTED with reason `conflict_after_admit` when a dissenting
+ * digest arrives afterwards.
+ */
+export interface StateChange {
+  eventKey: string;
+  from: EventState | null;
+  to: EventState;
+  /** digest_conflict | hold_expired | removed | conflict_after_admit | a canonical absent reason */
+  reason?: string;
+  via?: AdmissionVia;
+  q?: number;
+  /** The source whose observation caused the change, when one did. */
+  source?: SourceId;
+  /** Sources that agree on the admitted digest. */
+  sources?: SourceId[];
+  missingSources?: SourceId[];
+}
+
+export type StateChangeListener = (change: StateChange) => void;

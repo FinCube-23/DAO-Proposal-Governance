@@ -14,6 +14,8 @@ import {
   EventSource,
   NormalizedEvent,
   SourceId,
+  StateChange,
+  StateChangeListener,
 } from './dori.types';
 import { evidenceOf } from './event-key';
 
@@ -38,6 +40,8 @@ export class ReconcilerService {
   private readonly kickRuns = new Set<Promise<void>>();
   /** Keys with a canonical lookup in flight (the key lock is not held for it). */
   private readonly resolving = new Set<string>();
+  /** Ingests that started and have not finished: stop() waits for them. */
+  private readonly inflight = new Set<Promise<void>>();
 
   constructor(
     private readonly cfg: DoriConfig,
@@ -46,6 +50,7 @@ export class ReconcilerService {
     private readonly metrics: DoriMetrics,
     private readonly getSources: () => EventSource[],
     private readonly clock: () => number = Date.now,
+    private readonly onChange: StateChangeListener | null = null,
   ) {}
 
   sink(): EventSink {
@@ -78,9 +83,16 @@ export class ReconcilerService {
       }
       for (const t of this.kickTimers) clearTimeout(t);
       this.kickTimers.clear();
-      const pending: Promise<void>[] = [...this.kickRuns];
-      if (this.sweeping) pending.push(this.sweeping);
-      await Promise.all(pending.map((p) => p.catch(() => undefined)));
+      // Flush: wait for every write that already started (ingests, canonical
+      // resolutions, the running sweep). New work is refused once `stopped`
+      // is set, so this converges; the loop covers work that was scheduled by
+      // a run that was itself still in flight.
+      for (;;) {
+        const pending: Promise<void>[] = [...this.kickRuns, ...this.inflight];
+        if (this.sweeping) pending.push(this.sweeping);
+        if (pending.length === 0) break;
+        await Promise.all(pending.map((p) => p.catch(() => undefined)));
+      }
     } catch (err) {
       this.logError('stop', err);
     }
@@ -89,6 +101,21 @@ export class ReconcilerService {
   // ---------------------------------------------------------------- ingest
 
   async ingest(ev: NormalizedEvent): Promise<void> {
+    // After stop() nothing is written: the database may be closing. The
+    // observation is not lost, a restarted observer scans the range again
+    // (observations are idempotent).
+    if (this.stopped) {
+      this.safeInc('ingest_after_stop', ev.source);
+      return;
+    }
+    const run: Promise<void> = this.ingestOne(ev).finally(() =>
+      this.inflight.delete(run),
+    );
+    this.inflight.add(run);
+    await run;
+  }
+
+  private async ingestOne(ev: NormalizedEvent): Promise<void> {
     let kickKey: string | null = null;
     try {
       if (ev.contract !== this.cfg.contract) {
@@ -158,6 +185,13 @@ export class ReconcilerService {
           this.logger.warn(
             `key ${short(eventKey)} saw a dissenting digest from ${ev.source} after admission`,
           );
+          this.emit({
+            eventKey,
+            from: 'ADMITTED',
+            to: 'ADMITTED',
+            reason: 'conflict_after_admit',
+            source: ev.source,
+          });
         }
         if (inserted || !adm.conflictAfterAdmit)
           this.metrics.inc('conflict_after_admit');
@@ -178,6 +212,13 @@ export class ReconcilerService {
         this.logger.log(
           `key ${short(eventKey)} REJECTED (removed by ${ev.source})`,
         );
+        this.emit({
+          eventKey,
+          from: row.state,
+          to: 'REJECTED',
+          reason: 'removed',
+          source: ev.source,
+        });
       }
       return null;
     }
@@ -185,6 +226,15 @@ export class ReconcilerService {
     const all = await this.store.listObservations(eventKey);
     const obs = all.filter((o) => !o.removed);
     const digests = new Set(obs.map((o) => o.digest));
+
+    if (inserted && all.length === 1 && row.state === 'OBSERVED') {
+      this.emit({
+        eventKey,
+        from: null,
+        to: 'OBSERVED',
+        source: ev.source,
+      });
+    }
 
     if (digests.size >= 2) {
       if (row.state === 'OBSERVED') {
@@ -203,6 +253,13 @@ export class ReconcilerService {
           this.logger.log(
             `key ${short(eventKey)} OBSERVED -> CONFLICT (digests differ)`,
           );
+          this.emit({
+            eventKey,
+            from: 'OBSERVED',
+            to: 'CONFLICT',
+            reason: 'digest_conflict',
+            source: ev.source,
+          });
         }
       }
       return eventKey;
@@ -238,6 +295,15 @@ export class ReconcilerService {
           this.logger.log(
             `key ${short(eventKey)} ${row.state} -> ADMITTED via quorum (${adm.sources.join(',')})`,
           );
+          this.emit({
+            eventKey,
+            from: row.state,
+            to: 'ADMITTED',
+            via: 'quorum',
+            q: adm.q,
+            sources: adm.sources,
+            missingSources: adm.missingSources,
+          });
         }
       }
     }
@@ -300,6 +366,12 @@ export class ReconcilerService {
         this.logger.log(
           `key ${short(row.eventKey)} OBSERVED -> CONFLICT (hold expired below q)`,
         );
+        this.emit({
+          eventKey: row.eventKey,
+          from: 'OBSERVED',
+          to: 'CONFLICT',
+          reason: 'hold_expired',
+        });
         return true;
       }
       return row.state === 'CONFLICT';
@@ -447,6 +519,15 @@ export class ReconcilerService {
         this.logger.log(
           `key ${short(eventKey)} CONFLICT -> ADMITTED via canonical (${adm.sources.length} agreeing, ${dissenting.length} dissenting)`,
         );
+        this.emit({
+          eventKey,
+          from: 'CONFLICT',
+          to: 'ADMITTED',
+          via: 'canonical',
+          q: adm.q,
+          sources: adm.sources,
+          missingSources: adm.missingSources,
+        });
       }
       return;
     }
@@ -468,6 +549,12 @@ export class ReconcilerService {
         this.logger.log(
           `key ${short(eventKey)} CONFLICT -> REJECTED (${res.reason})`,
         );
+        this.emit({
+          eventKey,
+          from: 'CONFLICT',
+          to: 'REJECTED',
+          reason: res.reason,
+        });
       }
       return;
     }
@@ -554,9 +641,19 @@ export class ReconcilerService {
     }
   }
 
-  private safeInc(name: string): void {
+  /** Reports a state change to the listener; a failing listener never breaks the flow. */
+  private emit(change: StateChange): void {
+    if (!this.onChange) return;
     try {
-      this.metrics.inc(name);
+      this.onChange(change);
+    } catch (err) {
+      this.logError('state change listener', err);
+    }
+  }
+
+  private safeInc(name: string, source?: SourceId): void {
+    try {
+      this.metrics.inc(name, source);
     } catch {
       // metrics must never break the flow
     }

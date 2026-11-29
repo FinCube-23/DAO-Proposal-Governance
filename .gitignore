@@ -10,3 +10,6 @@ scripts/*/r*.json
 
 node_modules/*
 backend/pgadmin/pgpass
+
+# DORI observer container env files hold credentials
+eval/dori-observer/*.env
