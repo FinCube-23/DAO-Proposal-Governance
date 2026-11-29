@@ -21,7 +21,11 @@
     "typeorm:generate": "npx typeorm-ts-node-commonjs migration:generate -d db/data-source.local.ts",
     "typeorm:migrate": "npx typeorm-ts-node-commonjs migration:run -d db/data-source.local.ts",
     "typeorm:revert": "npx typeorm-ts-node-commonjs migration:revert -d db/data-source.local.ts",
-    "typeorm:drop": "npx typeorm-ts-node-commonjs schema:drop -d db/data-source.local.ts"
+    "typeorm:drop": "npx typeorm-ts-node-commonjs schema:drop -d db/data-source.local.ts",
+    "dori:observer:start": "bash ../../eval/dori-observer/scripts/start.sh",
+    "dori:observer:stop": "bash ../../eval/dori-observer/scripts/stop.sh",
+    "dori:observer:reset": "bash ../../eval/dori-observer/scripts/reset.sh",
+    "dori:observer:smoke": "bash ../../eval/dori-observer/scripts/smoke.sh"
   },
   "dependencies": {
     "@apollo/client": "^3.10.2",
