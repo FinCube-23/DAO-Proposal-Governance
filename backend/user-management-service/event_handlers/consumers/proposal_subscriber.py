@@ -4,6 +4,7 @@ from typing import Dict, Callable
 from event_handlers.utils.rabbitmq_connector import RabbitMQConnector
 from event_handlers.utils.types import ResponseTransactionStatusDto
 from organizations.services.onchain_verification_service import OnchainVerificationService
+from organizations.repositories.onchain_verification_repository import OnchainVerificationRepository
 from custom_metrics import track_rabbitmq_consume
 from logging_config import logger
 
@@ -162,10 +163,10 @@ class ProposalSubscriber:
         try:
             if eventType == 'ProposalExecuted':
                 logger.log("Redirecting the AUDIT-TRAIL-SERVICE event call to Execute Proposal")
-                OnchainVerificationService.update_verification_status_by_onchain_id(onchainId, 'approved')
+                OnchainVerificationService.update_onchain_verification_status_by_onchain_id(onchainId, 'approved')
             elif eventType == 'ProposalCanceled':
                 logger.log("Redirecting the AUDIT-TRAIL-SERVICE event call to Cancel Proposal")
-                OnchainVerificationService.update_verification_status_by_onchain_id(onchainId, 'cancelled')
+                OnchainVerificationService.update_onchain_verification_status_by_onchain_id(onchainId, 'cancelled')
             else:
                 logger.log(f"Unknown proposal event type: {eventType}")
         except Exception as e:
@@ -195,7 +196,7 @@ class ProposalSubscriber:
 
         try:
             # Check if OnChainValidation record exists
-            verification = OnchainVerificationService.get_verifications_by_trx_hash(trxHash)
+            verification = OnchainVerificationRepository.get_onchain_verification_details_by_trx_hash(trxHash)
             if not verification:
                 print(f" [!] No OnChainValidation record found for {trxHash}")
                 logger.log(f"No OnChainValidation record found for {trxHash}")
@@ -206,7 +207,7 @@ class ProposalSubscriber:
             logger.log(f"Found OnChainValidation record (ID: {verification.id}) for {trxHash}")
 
             # Update the onchainId field with the proposal ID from the event
-            updated_verification = OnchainVerificationService.update_verification_onchain_id_by_trx_hash(trxHash, onchainId)
+            updated_verification = OnchainVerificationService.update_onchain_verification_onchain_id_by_trx_hash(trxHash, onchainId)
             
             logger.log(f"Successfully updated OnChainValidation record (ID: {updated_verification.id}) with proposal ID: {onchainId}")
             logger.log(f"ProposalAdded event processed successfully for {trxHash}")

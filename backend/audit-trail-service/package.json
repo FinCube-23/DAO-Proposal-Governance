@@ -21,10 +21,17 @@
     "typeorm:generate": "npx typeorm-ts-node-commonjs migration:generate -d db/data-source.local.ts",
     "typeorm:migrate": "npx typeorm-ts-node-commonjs migration:run -d db/data-source.local.ts",
     "typeorm:revert": "npx typeorm-ts-node-commonjs migration:revert -d db/data-source.local.ts",
-    "typeorm:drop": "npx typeorm-ts-node-commonjs schema:drop -d db/data-source.local.ts"
+    "typeorm:drop": "npx typeorm-ts-node-commonjs schema:drop -d db/data-source.local.ts",
+    "dori:observer:start": "bash ../../eval/dori-observer/scripts/start.sh",
+    "dori:observer:stop": "bash ../../eval/dori-observer/scripts/stop.sh",
+    "dori:observer:reset": "bash ../../eval/dori-observer/scripts/reset.sh",
+    "dori:observer:smoke": "bash ../../eval/dori-observer/scripts/smoke.sh"
   },
   "dependencies": {
     "@apollo/client": "^3.10.2",
+    "@ethersproject/abi": "^5.8.0",
+    "@ethersproject/bytes": "^5.8.0",
+    "@ethersproject/keccak256": "^5.8.0",
     "@golevelup/nestjs-rabbitmq": "^5.7.0",
     "@nestjs/axios": "^4.0.1",
     "@nestjs/common": "^10.0.0",
@@ -74,7 +81,8 @@
     "rxjs": "^7.8.1",
     "typeorm": "^0.3.20",
     "winston": "^3.17.0",
-    "winston-loki": "^6.1.3"
+    "winston-loki": "^6.1.3",
+    "ws": "^8.18.0"
   },
   "devDependencies": {
     "@nestjs/cli": "^10.0.0",

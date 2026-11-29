@@ -1,0 +1,54 @@
+# DORI observer as a container of its own, for experiments only.
+#
+#   docker compose -f eval/dori-observer/docker-compose.dori-observer.yml \
+#     --profile dori-eval up -d dori-observer
+#
+# (npm run dori:observer:start does exactly that.) Without --profile dori-eval
+# this file defines no running service: `docker compose ... config --services`
+# prints nothing and `up` starts nothing.
+#
+# - Same image as the audit-trail service (audit-trail-service-audit-app, built
+#   by backend/audit-trail-service/docker-compose.yml). This file never builds.
+# - Its own compose project ("dori-observer"): starting, stopping or removing it
+#   can never touch the audit_service_api container or its database.
+# - Form of the command: DEV. That image is built with APP_ENV=DEVELOPMENT, so it
+#   has ts-node and every devDependency, and the current ./src is mounted
+#   read-only: no image rebuild is needed after a code change. A PRODUCTION image
+#   (npm ci --omit=dev) has no ts-node; there run the compiled entry instead:
+#     command: ["node", "dist/entrypoints/dori-observer.js"]
+#   (dist is baked into the image, so rebuild the image after code changes).
+# - The replay server runs on the Mac host: reach it through
+#   host.docker.internal (DORI_WS_URL=ws://host.docker.internal:PORT,
+#   DORI_RPC_URL=http://host.docker.internal:PORT) in the env file.
+name: dori-observer
+
+services:
+  dori-observer:
+    profiles: ["dori-eval"]
+    image: ${DORI_OBSERVER_IMAGE:-audit-trail-service-audit-app}
+    pull_policy: never
+    container_name: dori_observer
+    working_dir: /app
+    # Passed by path: DORI_OBSERVER_ENV_FILE=/abs/path/observer.env (the npm
+    # scripts take it as an argument). See dori-observer.env.example.
+    env_file:
+      - path: ${DORI_OBSERVER_ENV_FILE:-./dori-observer.env}
+        required: false
+    environment:
+      GIT_COMMIT: ${GIT_COMMIT:-unknown}
+      TS_NODE_PROJECT: /app/tsconfig.json
+    volumes:
+      - ../../backend/audit-trail-service/src:/app/src:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # node is PID 1 (exec form), so docker stop's SIGTERM reaches the process,
+    # which flushes pending writes and logs "stopped" before it exits.
+    command: ["node", "-r", "ts-node/register/transpile-only", "src/entrypoints/dori-observer.ts"]
+    stop_grace_period: 30s
+    restart: "no"
+    networks:
+      - fincube23_network
+
+networks:
+  fincube23_network:
+    external: true
