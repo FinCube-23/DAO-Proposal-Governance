@@ -6,8 +6,8 @@ It watches one contract through three independent sources, reconciles them per *
 and records what it saw and when. It exists to measure source disagreement and missed
 notifications without touching the existing flow.
 
-- **Off by default.** With `DORI_ENABLED=false` (or unset) the module is empty: no
-  providers, no connections, no timers, no writes.
+- **Off by default.** With `DORI_ENABLED=false` (or unset) the module is not loaded at all
+  (`ConditionalModule` in `AppModule`): no providers, no connections, no timers, no writes.
 - **Writes only to its own tables** `dori_observations`, `dori_events`, `dori_admissions`.
 - **Publishes nothing.** No RabbitMQ, no `SchedulerRegistry`, no use of `TransactionUpdateService`.
 - **Independent of the existing listener and cron jobs.** Own WebSocket, own HTTP clients, own timers.
@@ -114,6 +114,34 @@ Required when `DORI_ENABLED=true`: `DORI_CHAIN_ID`, a head (`DORI_HEAD_RPC_URL` 
 topic and subgraph URL fall back to `DAO_CONTRACT_ADDRESS`, `PROPOSAL_TOPIC` and
 `SUBGRAPH_QUERY_ENDPOINT`. A bad configuration is logged and the observer stays down; it never
 stops the application. URLs are never logged beyond scheme and host.
+
+## Running it: the observer container
+
+Experiments run the observer as a process of its own, not inside the audit-trail service. The
+decision and the alternatives are in `docs/adr/0001-dori-observer-mode.md`.
+
+- Entry point: `src/entrypoints/dori-observer.ts` (database connection + `DoriModule`, nothing else).
+- Container: `eval/dori-observer/docker-compose.dori-observer.yml`, service `dori-observer`, profile
+  `dori-eval`, the audit-trail image, its own compose project, its own env file
+  (`eval/dori-observer/dori-observer.env.example`).
+- It validates every `DORI_*` setting (unknown names are errors) and exits with code 2 on any problem.
+  Output is JSON lines: `config` (effective configuration, URLs as scheme and host, git commit,
+  `eventKeyVersion`), `ready`, one `state_change` per EventKey transition (`from`, `to`, `reason`,
+  `via`, `q`, `sources`, `missingSources`), `stopping` and `stopped` (with the counters).
+- `DORI_TRACING=true` starts OpenTelemetry in the observer process; the default is off.
+
+```bash
+cd backend/audit-trail-service
+npm run dori:observer:start -- /path/to/dori-observer.env   # docker compose --profile dori-eval up -d
+npm run dori:observer:stop                                   # SIGTERM, flush, "stopped"
+npm run dori:observer:reset                                  # truncate the three dori_* tables (observer stopped)
+npm run dori:observer:smoke -- /path/to/dori-observer.env    # 20 s against a minimal replay server
+docker stats dori_observer                                   # the observer's own CPU and memory
+```
+
+`smoke` uses `eval/dori-observer/smoke/replay-server.js`, a minimal stand-in for the replay server
+(it replays 1200 blocks of the dataset from the local subgraph). It is for the smoke run only; the
+experiments use the replay server in `performance-testing`.
 
 ## Using it in an experiment
 
