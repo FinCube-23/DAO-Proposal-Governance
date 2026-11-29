@@ -1,36 +1,35 @@
-import { DynamicModule, Module } from '@nestjs/common';
+import { Module } from '@nestjs/common';
 import { loadDoriConfig } from './dori.config';
 import { DoriRepository } from './dori.repository';
 import { DoriService } from './dori.service';
 import { DORI_CONFIG } from './dori.tokens';
 
 /**
- * DORI observer. `register()` returns an EMPTY module (no providers, nothing
- * imported, no connections, no timers) unless DORI_ENABLED is exactly "true".
- * When enabled it registers three providers only: the parsed configuration,
- * the raw-SQL repository (which uses the application's existing DataSource,
- * no TypeORM entities) and the DoriService composition root.
+ * DORI observer. A plain module: it is switched on by the importer, not by
+ * itself.
+ *
+ * - In the audit-trail service, AppModule imports it through
+ *   `ConditionalModule.registerWhen(DoriModule, isDoriEnabled)`. With
+ *   DORI_ENABLED unset or false the module and its providers are never
+ *   instantiated: no configuration is parsed, no connection or timer exists.
+ * - In the observer entry point (src/entrypoints/dori-observer.ts) it is
+ *   imported directly next to the database connection.
+ *
+ * It provides three things only: the parsed configuration, the raw-SQL
+ * repository (it uses the application's existing DataSource, no TypeORM
+ * entities) and the DoriService composition root.
  *
  * Deliberately NOT imported: TransactionUpdateModule, RabbitMQ, the schedule
  * module. The observer publishes nothing and shares no timers with the
  * existing listener and cron jobs.
  */
-@Module({})
-export class DoriModule {
-  static register(
-    env: Record<string, string | undefined> = process.env,
-  ): DynamicModule {
-    const loaded = loadDoriConfig(env);
-    if (!loaded.config.enabled) {
-      return { module: DoriModule };
-    }
-    return {
-      module: DoriModule,
-      providers: [
-        { provide: DORI_CONFIG, useValue: loaded },
-        DoriRepository,
-        DoriService,
-      ],
-    };
-  }
-}
+@Module({
+  providers: [
+    // Read when the module is instantiated, i.e. after ConfigModule has
+    // loaded .env into process.env.
+    { provide: DORI_CONFIG, useFactory: () => loadDoriConfig(process.env) },
+    DoriRepository,
+    DoriService,
+  ],
+})
+export class DoriModule {}

@@ -23,7 +23,7 @@ const METRICS_LOG_INTERVAL_MS = 60_000;
 
 /**
  * Composition root of the DORI observer. Registered only when DORI_ENABLED is
- * true (see DoriModule.register). It owns its own clients and timers, writes
+ * true (see DoriModule). It owns its own clients and timers, writes
  * only to the dori_* tables and publishes nothing. start() never throws: a
  * misconfigured or failing observer logs and stays down, it never takes the
  * host application with it.

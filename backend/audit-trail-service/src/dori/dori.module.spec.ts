@@ -1,7 +1,10 @@
 import { Global, Module } from '@nestjs/common';
+import { ConditionalModule, ConfigModule } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { DataSource } from 'typeorm';
-import { loadDoriConfig } from './dori.config';
+import { isDoriEnabled, loadDoriConfig } from './dori.config';
 import { DoriModule } from './dori.module';
 import { DoriRepository } from './dori.repository';
 import { DoriService } from './dori.service';
@@ -33,10 +36,45 @@ function fakeDbModule(query: jest.Mock) {
   return FakeDbModule;
 }
 
-describe('DoriModule.register', () => {
+/** Sets process.env for one test (ConditionalModule reads process.env) and restores it. */
+function useEnv(env: Record<string, string | undefined>): () => void {
+  const saved: Record<string, string | undefined> = {};
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('DORI_')) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+  }
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined) process.env[k] = v;
+  }
+  return () => {
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith('DORI_')) delete process.env[key];
+    }
+    for (const [k, v] of Object.entries(saved)) {
+      if (v !== undefined) process.env[k] = v;
+    }
+  };
+}
+
+/** The same wiring AppModule uses, on top of a config module that loads no file. */
+function conditionalDori(extra: unknown[] = []) {
+  return Test.createTestingModule({
+    imports: [
+      ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true }),
+      ...(extra as never[]),
+      ConditionalModule.registerWhen(DoriModule, isDoriEnabled, {
+        debug: false,
+      }),
+    ],
+  }).compile();
+}
+
+describe('DoriModule behind ConditionalModule (as in AppModule)', () => {
   describe('disabled (the default)', () => {
     it.each([
-      ['no variables at all', {}],
+      ['no DORI variables at all', {}],
       ['DORI_ENABLED unset', { DORI_Q: '2' }],
       ['DORI_ENABLED=false', { DORI_ENABLED: 'false' }],
       ['DORI_ENABLED empty', { DORI_ENABLED: '' }],
@@ -45,92 +83,157 @@ describe('DoriModule.register', () => {
         'DORI_ENABLED=false with every other variable set',
         { ...VALID_ENV, DORI_ENABLED: 'false' },
       ],
+      [
+        'every variable set but DORI_ENABLED unset',
+        { ...VALID_ENV, DORI_ENABLED: undefined },
+      ],
     ])('no DORI provider resolves: %s', async (_name, env) => {
-      const moduleRef = await Test.createTestingModule({
-        imports: [DoriModule.register(env)],
-      }).compile();
-
-      expect(() => moduleRef.get(DoriService, { strict: false })).toThrow();
-      expect(() => moduleRef.get(DoriRepository, { strict: false })).toThrow();
-      expect(() => moduleRef.get(DORI_CONFIG, { strict: false })).toThrow();
-    });
-
-    it('returns a module without providers or imports', () => {
-      const dynamic = DoriModule.register({});
-      expect(dynamic.providers ?? []).toHaveLength(0);
-      expect(dynamic.imports ?? []).toHaveLength(0);
-    });
-
-    it('reads process.env by default and treats an unset DORI_ENABLED as disabled', () => {
-      const saved = process.env.DORI_ENABLED;
-      delete process.env.DORI_ENABLED;
+      const restore = useEnv(env);
       try {
-        expect(DoriModule.register().providers ?? []).toHaveLength(0);
+        const moduleRef = await conditionalDori();
+
+        expect(() => moduleRef.get(DoriService, { strict: false })).toThrow();
+        expect(() =>
+          moduleRef.get(DoriRepository, { strict: false }),
+        ).toThrow();
+        expect(() => moduleRef.get(DORI_CONFIG, { strict: false })).toThrow();
       } finally {
-        if (saved !== undefined) process.env.DORI_ENABLED = saved;
+        restore();
       }
+    });
+
+    it('does not parse the configuration or touch the database', async () => {
+      const query = jest.fn();
+      const restore = useEnv({ DORI_Q: 'not-a-number' });
+      try {
+        const moduleRef = await conditionalDori([fakeDbModule(query)]);
+        await moduleRef.init();
+        expect(query).not.toHaveBeenCalled();
+        await moduleRef.close();
+      } finally {
+        restore();
+      }
+    });
+
+    it('would load the module for an unset variable with the string form (why AppModule passes a predicate)', async () => {
+      const restore = useEnv({});
+      try {
+        const moduleRef = await Test.createTestingModule({
+          imports: [
+            ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true }),
+            fakeDbModule(jest.fn()),
+            ConditionalModule.registerWhen(DoriModule, 'DORI_ENABLED', {
+              debug: false,
+            }),
+          ],
+        }).compile();
+        expect(moduleRef.get(DoriService, { strict: false })).toBeDefined();
+      } finally {
+        restore();
+      }
+    });
+
+    it('AppModule uses the predicate form, never the string form', () => {
+      const source = readFileSync(join(__dirname, '../app.module.ts'), 'utf8');
+      expect(source).toMatch(
+        /ConditionalModule\.registerWhen\(\s*DoriModule,\s*isDoriEnabled\s*\)/,
+      );
+      expect(source).not.toMatch(/DoriModule\.register\(/);
     });
   });
 
   describe('enabled', () => {
-    it('registers exactly the configuration, the repository and the service', async () => {
-      const dynamic = DoriModule.register(VALID_ENV);
-      expect(dynamic.providers).toHaveLength(3);
-      expect(dynamic.imports ?? []).toHaveLength(0);
+    it('provides exactly the configuration, the repository and the service', async () => {
+      const restore = useEnv(VALID_ENV);
+      try {
+        const moduleRef = await conditionalDori([fakeDbModule(jest.fn())]);
+        // compile() only: lifecycle hooks do not run, nothing connects
 
-      const moduleRef = await Test.createTestingModule({
-        imports: [fakeDbModule(jest.fn()), dynamic],
-      }).compile(); // compile() only: lifecycle hooks do not run, nothing connects
-
-      expect(moduleRef.get(DoriService, { strict: false })).toBeInstanceOf(
-        DoriService,
-      );
-      expect(moduleRef.get(DoriRepository, { strict: false })).toBeInstanceOf(
-        DoriRepository,
-      );
+        expect(moduleRef.get(DoriService, { strict: false })).toBeInstanceOf(
+          DoriService,
+        );
+        expect(moduleRef.get(DoriRepository, { strict: false })).toBeInstanceOf(
+          DoriRepository,
+        );
+        expect(
+          moduleRef.get(DORI_CONFIG, { strict: false }).config.enabled,
+        ).toBe(true);
+      } finally {
+        restore();
+      }
     });
+
+    it.each([['true'], ['TRUE'], [' true ']])(
+      'DORI_ENABLED=%j enables it',
+      async (value) => {
+        const restore = useEnv({ ...VALID_ENV, DORI_ENABLED: value });
+        try {
+          const moduleRef = await conditionalDori([fakeDbModule(jest.fn())]);
+          expect(moduleRef.get(DoriService, { strict: false })).toBeDefined();
+        } finally {
+          restore();
+        }
+      },
+    );
 
     it('does not start, and does not throw, when the configuration is invalid', async () => {
       const query = jest.fn();
-      const moduleRef = await Test.createTestingModule({
-        imports: [
-          fakeDbModule(query),
-          DoriModule.register({
-            ...VALID_ENV,
-            DORI_Q: '3',
-            DORI_SOURCES: 'ws,getlogs',
-          }),
-        ],
-      }).compile();
-
-      const service = moduleRef.get(DoriService, { strict: false });
-      await expect(service.start()).resolves.toBe(false);
-      expect(query).not.toHaveBeenCalled();
+      const restore = useEnv({
+        ...VALID_ENV,
+        DORI_Q: '3',
+        DORI_SOURCES: 'ws,getlogs',
+      });
+      try {
+        const moduleRef = await conditionalDori([fakeDbModule(query)]);
+        const service = moduleRef.get(DoriService, { strict: false });
+        await expect(service.start()).resolves.toBe(false);
+        expect(query).not.toHaveBeenCalled();
+      } finally {
+        restore();
+      }
     });
 
     it('does not start, and does not throw, when the dori_* tables are missing', async () => {
       const query = jest.fn().mockResolvedValue([{ n: 0 }]);
-      const moduleRef = await Test.createTestingModule({
-        imports: [fakeDbModule(query), DoriModule.register(VALID_ENV)],
-      }).compile();
-
-      const service = moduleRef.get(DoriService, { strict: false });
-      await expect(service.start()).resolves.toBe(false);
-      expect(query).toHaveBeenCalledTimes(1);
-      await expect(service.stop()).resolves.toBeUndefined();
+      const restore = useEnv(VALID_ENV);
+      try {
+        const moduleRef = await conditionalDori([fakeDbModule(query)]);
+        const service = moduleRef.get(DoriService, { strict: false });
+        await expect(service.start()).resolves.toBe(false);
+        expect(query).toHaveBeenCalledTimes(1);
+        await expect(service.stop()).resolves.toBeUndefined();
+      } finally {
+        restore();
+      }
     });
 
     it('does not start, and does not throw, when the database cannot be reached', async () => {
       const query = jest
         .fn()
         .mockRejectedValue(new Error('connection refused'));
-      const moduleRef = await Test.createTestingModule({
-        imports: [fakeDbModule(query), DoriModule.register(VALID_ENV)],
-      }).compile();
-
-      const service = moduleRef.get(DoriService, { strict: false });
-      await expect(service.start()).resolves.toBe(false);
+      const restore = useEnv(VALID_ENV);
+      try {
+        const moduleRef = await conditionalDori([fakeDbModule(query)]);
+        const service = moduleRef.get(DoriService, { strict: false });
+        await expect(service.start()).resolves.toBe(false);
+      } finally {
+        restore();
+      }
     });
+  });
+});
+
+describe('isDoriEnabled', () => {
+  it.each([
+    [{}, false],
+    [{ DORI_ENABLED: '' }, false],
+    [{ DORI_ENABLED: 'false' }, false],
+    [{ DORI_ENABLED: '0' }, false],
+    [{ DORI_ENABLED: 'yes' }, false],
+    [{ DORI_ENABLED: 'true' }, true],
+    [{ DORI_ENABLED: 'True' }, true],
+  ])('%j -> %s', (env, expected) => {
+    expect(isDoriEnabled(env)).toBe(expected);
   });
 });
 

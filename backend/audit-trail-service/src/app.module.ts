@@ -1,5 +1,5 @@
 import { Inject, MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { ConditionalModule, ConfigModule } from '@nestjs/config';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { DatabaseModule } from './database/database.module';
@@ -16,6 +16,7 @@ import { trace, context, SpanStatusCode } from '@opentelemetry/api';
 import { TraceContextService } from './shared/common/tracing/trace-context.service';
 import { TracingModule } from './shared/common/tracing/tracing.module';
 import { DoriModule } from './dori/dori.module';
+import { isDoriEnabled } from './dori/dori.config';
 
 @Module({
   imports: [
@@ -30,8 +31,10 @@ import { DoriModule } from './dori/dori.module';
     TasksModule,
     TransactionGatewayModule,
     TracingModule,
-    // DORI observer: an empty module unless DORI_ENABLED=true.
-    DoriModule.register(),
+    // DORI observer: loaded only when DORI_ENABLED=true. The predicate is
+    // explicit because the string form of registerWhen also loads the module
+    // when the variable is unset.
+    ConditionalModule.registerWhen(DoriModule, isDoriEnabled),
   ],
   controllers: [AppController],
   providers: [

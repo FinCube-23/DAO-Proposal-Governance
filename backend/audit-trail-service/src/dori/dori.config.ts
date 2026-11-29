@@ -62,6 +62,16 @@ export interface LoadedDoriConfig {
 
 type Env = Record<string, string | undefined>;
 
+/**
+ * The one switch of the observer: only the literal "true" (any case) enables
+ * it. Unset, empty, "false" and anything else keep it off. Used by
+ * ConditionalModule in AppModule, whose built-in string form would LOAD the
+ * module when the variable is unset (it only skips on "false").
+ */
+export function isDoriEnabled(env: Env = process.env): boolean {
+  return env.DORI_ENABLED?.trim().toLowerCase() === 'true';
+}
+
 export function loadDoriConfig(env: Env = process.env): LoadedDoriConfig {
   const errors: string[] = [];
   const str = (name: string, fallbackName?: string): string | null => {
@@ -103,7 +113,7 @@ export function loadDoriConfig(env: Env = process.env): LoadedDoriConfig {
     return def;
   };
 
-  const enabled = env.DORI_ENABLED?.trim().toLowerCase() === 'true';
+  const enabled = isDoriEnabled(env);
 
   const sourcesRaw = (str('DORI_SOURCES') ?? SOURCE_IDS.join(','))
     .split(',')
