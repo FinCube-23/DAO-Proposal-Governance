@@ -3,6 +3,7 @@
 - Status: accepted
 - Scope: `backend/audit-trail-service` (`src/dori`, `src/entrypoints`), `eval/dori-observer`
 - Refs: ED-2, R1-5
+- Detailed design: [low-level design of the observer](../../backend/audit-trail-service/src/dori/README.md)
 
 ## Context
 
